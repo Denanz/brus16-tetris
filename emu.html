@@ -1,0 +1,389 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Brus-16 — Tetris</title>
+<style>
+  body { margin: 0; padding: 12px; background: #101014; color: #ddd;
+         font: 14px/1.5 system-ui, sans-serif; text-align: center; }
+  main { display: grid; justify-items: center; gap: 12px; }
+  .game { position: relative; }
+  canvas { display: block; box-sizing: border-box; height: auto;
+           width: min(1280px, calc(100vw - 24px), max(180px, calc((100vh - 116px) * 4 / 3)));
+           background: #000; image-rendering: pixelated; border: 1px solid #333; }
+  .game.dragging canvas { border-color: #9a9; }
+  #open { position: absolute; inset: 0; margin: auto; width: 48px; height: 48px;
+          background: #222; color: #ddd; border: 1px solid #555; border-radius: 8px;
+          cursor: pointer; }
+  .keys { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px 16px;
+          max-width: 680px; padding: 0; margin: 0; list-style: none; }
+  .keys li { white-space: nowrap; }
+  kbd { background: #222; border: 1px solid #555; border-radius: 4px;
+         padding: 1px 6px; font-family: monospace; }
+</style>
+</head>
+<body>
+<main>
+  <div class="game" id="game">
+    <canvas id="screen" width="1280" height="960" aria-label="Игровое поле"></canvas>
+    <button id="open" type="button" aria-label="Открыть картридж">
+      <svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" fill="none"
+           stroke="currentColor" stroke-width="2" stroke-linejoin="round">
+        <path d="M3 19V6h7l2 2h9v11z"/>
+      </svg>
+    </button>
+    <input type="file" id="file" accept=".bin" hidden>
+  </div>
+  <ul class="keys" aria-label="Управление">
+    <li><kbd>←</kbd> <kbd>→</kbd> Сдвиг</li>
+    <li><kbd>↓</kbd> Быстрое падение</li>
+    <li><kbd>↑</kbd> Мгновенное падение</li>
+    <li><kbd>Z</kbd> <kbd>X</kbd> Поворот</li>
+    <li><kbd>C</kbd> HOLD</li>
+    <li><kbd>V</kbd> Пауза</li>
+    <li><kbd>Z</kbd> Рестарт после проигрыша</li>
+  </ul>
+</main>
+<script>
+'use strict';
+
+// ---------------------------------------------------------------------------
+// CPU and sound model based on https://github.com/true-grue/Brus-16 (MIT).
+// ---------------------------------------------------------------------------
+
+const CODE_SIZE = 8192, DATA_SIZE = 8192, STACK_SIZE = 32, RSTACK_SIZE = 16;
+const SCREEN_W = 640, SCREEN_H = 480, ZOOM = 2;
+const RECT_NUM = 64, RECT_SIZE = 6, RECT_MEM = 7808;
+const KEY_NUM = 16, KEY_MEM = 7792;
+const OSC_NUM = 16, OSC_SIZE = 4, OSC_MEM = 7728;
+const SYSTEM_MEM = 7728;
+const SR = 44100, FPS = 60, SAMPLES_PER_FRAME = SR / FPS;
+const TABLE_SIZE = 1024, TABLE_BITS = 6, AMP_BITS = 15, DECAY_BITS = 6,
+      DECAY_SCALE = 64;
+
+const OP0 = ['ADD','SUB','MUL','AND','OR','XOR','SHL','SHR','SHRA',
+             'EQ','NEQ','LT','LE','GT','GE','LTU','LOAD','STORE',
+             'LOCALS','SET_FP','RET','PUSH','PUSH_MR','WAIT'];
+const OP1 = ['JMP','JZ','CALL','PUSHU'];
+
+function sext16(x) { x &= 0xffff; return x & 0x8000 ? x - 0x10000 : x; }
+function sext9(x)  { x &= 0x1ff;  return x & 0x100  ? x - 0x200  : x; }
+
+class CPU {
+  constructor(code, data) {
+    this.code = code; this.data = data;
+    this.pc = 0; this.sp = 0; this.rp = 0;
+    this.stack = new Uint16Array(STACK_SIZE);
+    this.rstack = new Uint16Array(RSTACK_SIZE);
+    this.fp = SYSTEM_MEM; this.addr = 0; this.wait = false;
+  }
+  push(x) {
+    if (this.sp < 0 || this.sp >= STACK_SIZE) throw new Error('stack overflow');
+    this.stack[this.sp++] = x & 0xffff;
+  }
+  pop() {
+    if (this.sp <= 0 || this.sp > STACK_SIZE) throw new Error('stack underflow');
+    return this.stack[--this.sp];
+  }
+  rpush(x) {
+    if (this.rp < 0 || this.rp >= RSTACK_SIZE) throw new Error('rstack overflow');
+    this.rstack[this.rp++] = x & 0xffff;
+  }
+  rpop() {
+    if (this.rp <= 0 || this.rp > RSTACK_SIZE) throw new Error('rstack underflow');
+    return this.rstack[--this.rp];
+  }
+  alu(op, imm, simm) {
+    // The hardware sign-extends the 9-bit immediate into a uint16 operand.
+    const y = ((imm ? simm : this.pop()) & 0xffff);
+    const x = this.pop();
+    switch (op) {
+      case 0: return (x + y) & 0xffff;
+      case 1: return (x - y) & 0xffff;
+      case 2: return (sext16(x) * sext16(y)) & 0xffff;
+      case 3: return x & y;
+      case 4: return x | y;
+      case 5: return x ^ y;
+      case 6: return (x << y) & 0xffff;
+      case 7: return x >>> y;
+      case 8: return (sext16(x) >> y) & 0xffff;
+      case 9: return x === y ? 1 : 0;
+      case 10: return x !== y ? 1 : 0;
+      case 11: return sext16(x) < sext16(y) ? 1 : 0;
+      case 12: return sext16(x) <= sext16(y) ? 1 : 0;
+      case 13: return sext16(x) > sext16(y) ? 1 : 0;
+      case 14: return sext16(x) >= sext16(y) ? 1 : 0;
+      case 15: return x < y ? 1 : 0;
+    }
+    throw new Error('bad alu op');
+  }
+  step() {
+    let val = this.code[this.pc & (CODE_SIZE - 1)];
+    let newPc = (this.pc + 1) & (CODE_SIZE - 1);
+    if ((val >> 15) & 1) {
+      const op = (val >> 13) & 3, imm = val & 0x1fff;
+      if (op === 0) newPc = imm;                       // JMP
+      else if (op === 1) newPc = this.pop() ? newPc : imm;  // JZ
+      else if (op === 2) { this.rpush(newPc); newPc = imm; } // CALL
+      else this.push(imm);                             // PUSHU
+    } else {
+      const op = (val >> 10) & 31, imm = (val >> 9) & 1, simm = sext9(val);
+      if (op <= 15) {
+        this.push(this.alu(op, imm, simm));
+      } else if (op === 16) {                          // LOAD
+        this.addr = (imm ? this.fp : this.pop()) + simm;
+      } else if (op === 17) {                          // STORE
+        this.addr = (imm ? this.fp : this.pop()) + simm;
+        this.data[this.addr & (DATA_SIZE - 1)] = this.pop();
+      } else if (op === 18) {                          // LOCALS
+        this.fp -= simm;
+      } else if (op === 19) {                          // SET_FP
+        this.fp = this.pop();
+      } else if (op === 20) {                          // RET
+        this.fp += simm; newPc = this.rpop();
+      } else if (op === 21) {                          // PUSH
+        this.push(simm);
+      } else if (op === 22) {                          // PUSH_MR
+        this.addr = this.data[this.addr & (DATA_SIZE - 1)];
+        this.push(this.addr);
+      } else if (op === 23) {                          // WAIT
+        this.wait = true;
+      } else throw new Error('bad op ' + op);
+    }
+    this.pc = newPc & (CODE_SIZE - 1);
+  }
+}
+
+function parseBin(blob) {
+  const v = new DataView(blob);
+  const codeSize = v.getUint16(0, true), dataSize = v.getUint16(2, true);
+  const code = new Uint16Array(CODE_SIZE), data = new Uint16Array(DATA_SIZE);
+  for (let i = 0; i < codeSize; i++) code[i] = v.getUint16(4 + i * 2, true);
+  const base = 4 + codeSize * 2;
+  for (let i = 0; i < dataSize; i++) data[i] = v.getUint16(base + i * 2, true);
+  return { code, data };
+}
+
+// ---------------------------------------------------------------------------
+// Sound processor: 16 additive sine oscillators (port of brus16_sfx.c)
+// ---------------------------------------------------------------------------
+
+const SINE = new Int16Array(TABLE_SIZE);
+for (let i = 0; i < TABLE_SIZE; i++)
+  SINE[i] = Math.round(32767 * Math.sin(2 * Math.PI * i / TABLE_SIZE));
+
+const oscs = [];
+for (let i = 0; i < OSC_NUM; i++)
+  oscs.push({ amp: 0, target: 0, decay: 32768, step: 0, phase: 0 });
+let decayCounter = 0;
+
+function sfxUpdate(data) {
+  let absAmp = 0, absStep = 0;
+  for (let i = 0; i < OSC_NUM; i++) {
+    const base = OSC_MEM + i * OSC_SIZE;
+    let amp = data[base + 2], step = data[base + 1];
+    if (data[base]) { absAmp = amp; absStep = step; }
+    else { amp = (absAmp * amp) >> 10; step = (absStep * step) >> 10; }
+    const o = oscs[i];
+    if (amp) o.target = amp;
+    o.step = step;
+    o.decay = data[base + 3];
+  }
+}
+
+function sfxProcess() {
+  let acc = 0;
+  const isDecay = (decayCounter & (DECAY_SCALE - 1)) === 0;
+  for (let i = 0; i < OSC_NUM; i++) {
+    const o = oscs[i];
+    o.amp = (o.amp + (((o.target - o.amp) | 0) >> DECAY_BITS)) & 0xffff;
+    acc += (SINE[(o.phase >> TABLE_BITS) & (TABLE_SIZE - 1)] * o.amp) >> AMP_BITS;
+    o.phase = (o.phase + o.step) & 0xffff;
+    if (isDecay) o.target = (o.target * o.decay) >> AMP_BITS;
+  }
+  decayCounter++;
+  return Math.max(-32768, Math.min(32767, acc));
+}
+
+// ---------------------------------------------------------------------------
+// Console frame driver
+// ---------------------------------------------------------------------------
+
+let cpu = null;
+const keys = new Uint8Array(KEY_NUM);
+
+function runFrame() {
+  if (!cpu) return;
+  for (let i = 0; i < KEY_NUM; i++) cpu.data[KEY_MEM + i] = keys[i];
+  let cycles = 0;
+  while (!cpu.wait) {
+    cpu.step();
+    if (++cycles > 400000) throw new Error('CPU ran away (missing wait)');
+  }
+  cpu.wait = false;
+  sfxUpdate(cpu.data);
+  produceSamples(SAMPLES_PER_FRAME);
+}
+
+function draw() {
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  if (!cpu) return;
+  let cx = 0, cy = 0;
+  const d = cpu.data;
+  for (let i = 0; i < RECT_NUM; i++) {
+    const a = RECT_MEM + i * RECT_SIZE;
+    const isAbs = d[a];
+    let x = sext16(d[a + 1]), y = sext16(d[a + 2]);
+    const w = d[a + 3], h = d[a + 4], color = d[a + 5];
+    if (isAbs) { cx = x; cy = y; }
+    else { x += cx; y += cy; }
+    if (!w || !h) continue;
+    const r5 = (color >> 11) & 0x1f, g6 = (color >> 5) & 0x3f, b5 = color & 0x1f;
+    ctx.fillStyle = 'rgb(' + ((r5 << 3) | (r5 >> 2)) + ',' +
+                             ((g6 << 2) | (g6 >> 4)) + ',' +
+                             ((b5 << 3) | (b5 >> 2)) + ')';
+    ctx.fillRect(x * ZOOM, y * ZOOM, w * ZOOM, h * ZOOM);
+  }
+}
+
+// 60 Hz scheduler decoupled from the display refresh rate.
+let last = performance.now(), acc = 0;
+function loop(now) {
+  acc += now - last; last = now;
+  if (acc > 100) acc = 100;
+  const step = 1000 / FPS;
+  while (acc >= step) { runFrame(); acc -= step; }
+  draw();
+  requestAnimationFrame(loop);
+}
+
+// ---------------------------------------------------------------------------
+// Audio: ring buffer filled per frame, drained by ScriptProcessorNode
+// ---------------------------------------------------------------------------
+
+let audioCtx = null, ring = new Int16Array(8192), ringStart = 0, ringEnd = 0;
+
+function produceSamples(n) {
+  if (!audioCtx) return;
+  for (let i = 0; i < n; i++) {
+    ring[ringEnd] = sfxProcess();
+    ringEnd = (ringEnd + 1) % ring.length;
+    if (ringEnd === ringStart) ringStart = (ringStart + 1) % ring.length;
+  }
+}
+
+function initAudio() {
+  if (audioCtx) return;
+  try {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const node = audioCtx.createScriptProcessor(2048, 0, 1);
+    node.onaudioprocess = (e) => {
+      const out = e.outputBuffer.getChannelData(0);
+      for (let i = 0; i < out.length; i++) {
+        if (ringStart === ringEnd) { out[i] = 0; continue; }
+        out[i] = ring[ringStart] / 32768;
+        ringStart = (ringStart + 1) % ring.length;
+      }
+    };
+    node.connect(audioCtx.destination);
+  } catch (e) { /* audio is optional */ }
+}
+
+// ---------------------------------------------------------------------------
+// Input
+// ---------------------------------------------------------------------------
+
+const KEYMAP = {
+  ArrowUp: 0, KeyW: 0,
+  ArrowDown: 1, KeyS: 1,
+  ArrowLeft: 2, KeyA: 2,
+  ArrowRight: 3, KeyD: 3,
+  KeyZ: 4, Digit1: 4,
+  KeyX: 5, Digit2: 5,
+  KeyC: 6, Digit3: 6,
+  KeyV: 7, Digit4: 7,
+  KeyI: 8, KeyK: 9, KeyJ: 10, KeyL: 11,
+  Digit7: 12, Digit8: 13, Digit9: 14, Digit0: 15,
+};
+
+// Fallback for environments that do not fill KeyboardEvent.code.
+const KEYBYCHAR = {
+  ArrowUp: 0, w: 0, W: 0,
+  ArrowDown: 1, s: 1, S: 1,
+  ArrowLeft: 2, a: 2, A: 2,
+  ArrowRight: 3, d: 3, D: 3,
+  z: 4, Z: 4, '1': 4,
+  x: 5, X: 5, '2': 5,
+  c: 6, C: 6, '3': 6,
+  v: 7, V: 7, '4': 7,
+  i: 8, k: 9, j: 10, l: 11,
+  '7': 12, '8': 13, '9': 14, '0': 15,
+};
+
+window.addEventListener('keydown', (e) => {
+  initAudio();
+  if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+  const k = KEYMAP[e.code] !== undefined ? KEYMAP[e.code] : KEYBYCHAR[e.key];
+  if (k !== undefined) { keys[k] = 1; e.preventDefault(); }
+});
+window.addEventListener('keyup', (e) => {
+  const k = KEYMAP[e.code] !== undefined ? KEYMAP[e.code] : KEYBYCHAR[e.key];
+  if (k !== undefined) keys[k] = 0;
+});
+window.addEventListener('mousedown', initAudio);
+
+// ---------------------------------------------------------------------------
+// Loading the cartridge
+// ---------------------------------------------------------------------------
+
+const canvas = document.getElementById('screen');
+const game = document.getElementById('game');
+const openButton = document.getElementById('open');
+const fileInput = document.getElementById('file');
+
+function startGame(buf) {
+  const { code, data } = parseBin(buf);
+  cpu = new CPU(code, data);
+  openButton.hidden = true;
+}
+
+function loadFile(file) {
+  file.arrayBuffer().then(startGame).catch((e) => console.warn('Cartridge:', e));
+}
+
+openButton.addEventListener('click', () => fileInput.click());
+fileInput.addEventListener('change', () => {
+  if (fileInput.files[0]) loadFile(fileInput.files[0]);
+  fileInput.value = '';
+});
+
+document.addEventListener('dragover', (e) => {
+  if (!e.dataTransfer.types.includes('Files')) return;
+  e.preventDefault();
+  game.classList.add('dragging');
+});
+document.addEventListener('dragleave', (e) => {
+  if (!e.relatedTarget) game.classList.remove('dragging');
+});
+document.addEventListener('drop', (e) => {
+  const file = e.dataTransfer.files[0];
+  if (!file) return;
+  e.preventDefault();
+  game.classList.remove('dragging');
+  loadFile(file);
+});
+
+if (location.protocol === 'http:' || location.protocol === 'https:') {
+  fetch('tetris.bin')
+    .then((r) => { if (!r.ok) throw new Error(r.status); return r.arrayBuffer(); })
+    .then((buf) => { if (!cpu) startGame(buf); })
+    .catch((e) => console.warn('Cartridge:', e));
+}
+
+requestAnimationFrame((t) => { last = t; requestAnimationFrame(loop); });
+</script>
+</body>
+</html>
